@@ -25,7 +25,7 @@ When upgrading, disable the old copy before registering the new folder. Enable t
 
 ## Ad status
 
-Open the gear on **Settings → Plugins → Installed → Twitch CleanFeed** and turn on **Show ad status**. **Ad status on** briefly marks the location in the single-stream player. **Blocking ads** appears there below the reload and close buttons during a detected break. The switch is off by default, and StreamNook remembers your choice.
+Open the gear on **Settings → Plugins → Installed → Twitch CleanFeed** and turn on **Show ad status**. **No ads detected** appears at the left edge of the top-right controls whenever the single-stream player menu is visible. The label reads **Blocking ads** during a detected break. The switch is off by default, and StreamNook remembers your choice.
 
 For broadcasts with multiple resolutions, choose **Source** for the broadcaster's original quality. During an ad break, CleanFeed prefers matching resolution and frame rate when that feed is close to the live edge. It can use a compatible lower rendition. If all available feeds carry ads, playback may buffer until clean segments return. Twitch Turbo and channel subscriptions that already provide ad-free playback use StreamNook's normal path.
 

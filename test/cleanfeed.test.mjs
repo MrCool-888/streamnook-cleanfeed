@@ -184,5 +184,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 3), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.9', hooks: [] }, {}, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.10', hooks: [] }, {}, null]);
 });
