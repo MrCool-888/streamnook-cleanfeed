@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { startPlaybackServer } from '../src/playback.mjs';
+import { readMaster } from '../src/twitch.mjs';
+
+const CDN = 'https://example.ttvnw.net';
+const LIVE_AT = 1760000000000;
+const VIDEO = '#EXT-X-STREAM-INF:BANDWIDTH=6000000,VIDEO="chunked",RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="avc1.64002A,mp4a.40.2"';
+const SOURCE = '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60 (source)"';
+const master = context => ['#EXTM3U', SOURCE, VIDEO, CDN + '/' + context + '.m3u8'].join('\n');
+const media = (first, last, { path = 'live', signed = 'a', hints = true, map = null, duration = 2 } = {}) => {
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:6', '#EXT-X-TARGETDURATION:6',
+        '#EXT-X-MEDIA-SEQUENCE:400', '#EXT-X-TWITCH-LIVE-SEQUENCE:' + first];
+    if (map) lines.push('#EXT-X-MAP:URI="' + CDN + '/' + map + '"');
+    for (let sequence = first; sequence <= last; sequence++) {
+        lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(LIVE_AT + sequence * 2000).toISOString(),
+            '#EXTINF:' + duration + ',live', CDN + '/' + path + '/' + sequence + '.ts?session=' + signed);
+    }
+    if (hints) lines.push('#EXT-X-TWITCH-PREFETCH:' + CDN + '/' + path + '/' + (last + 1) + '.ts?session=' + signed);
+    return lines.join('\n') + '\n';
+};
+const AD = '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:405\n' +
+    '#EXT-X-DATERANGE:ID="stitched-ad-test",CLASS="twitch-stitched-ad",START-DATE="2026-12-08T00:00:00Z",DURATION=15\n' +
+    '#EXTINF:2,Amazon|test\n' + CDN + '/adsquared/ad.ts\n' +
+    '#EXT-X-TWITCH-PREFETCH:' + CDN + '/adsquared/next.ts\n';
+
+async function relay(t, feeds, onAdStatus) {
+    const server = await startPlaybackServer({
+        onAdStatus,
+        loadMaster: async (_channel, context) => readMaster(master(context)),
+        readText: async url => ({ url, text: feeds[new URL(url).pathname.slice(1, -5)] }),
+    });
+    t.after(() => server.close());
+    async function resolve(streamId = 'solo') {
+        const result = await server.resolve({ stream_id: streamId, channel: 'example', auth_master: master('main') });
+        const url = result.master.split('\n').find(line => line.startsWith('http'));
+        return { result, url, load: async () => (await fetch(url)).text() };
+    }
+    return { ...(await resolve()), resolve };
+}
+
+test('the Source playlist advances through an ad and back on one URL with the same clock', async t => {
+    const feeds = { main: media(100, 102), embed: media(100, 102), popout: AD, site: AD };
+    const { result, load } = await relay(t, feeds);
+    assert.match(result.master, /1080p60 \(source\)/);
+    assert.match(result.master, /RESOLUTION=1920x1080,FRAME-RATE=60/);
+    assert.doesNotMatch(result.master, /ttvnw\.net/);
+    const before = await load();
+    assert.match(before, /#EXT-X-TARGETDURATION:2\n/);
+    assert.match(before, /live\/102\.ts\?session=a/);
+
+    feeds.main = AD;
+    feeds.embed = media(101, 104, { signed: 'embed' });
+    await delay(220);
+    const during = await load();
+    assert.match(during, /#EXT-X-MEDIA-SEQUENCE:100\n/);
+    assert.match(during, /#EXT-X-TARGETDURATION:2\n/);
+    assert.match(during, /live\/102\.ts\?session=a/);
+    assert.match(during, /live\/104\.ts\?session=embed/);
+    assert.doesNotMatch(during, /#EXT-X-DISCONTINUITY\n|adsquared|Amazon|stitched-ad/);
+
+    await delay(220);
+    assert.equal(await load(), during, 'a repeated active backup keeps its published window and prefetch');
+    feeds.main = media(103, 106, { signed: 'returned' });
+    await delay(220);
+    const resumed = await load();
+    assert.match(resumed, /live\/104\.ts\?session=embed/);
+    assert.match(resumed, /live\/106\.ts\?session=returned/);
+    assert.match(resumed, new RegExp(new Date(LIVE_AT + 106 * 2000).toISOString().replace('.', '\\.')));
+    assert.doesNotMatch(resumed, /#EXT-X-DISCONTINUITY\n/);
+});
+
+test('selects the freshest clean backup at the same quality and keeps a real boundary', async t => {
+    const feeds = { main: media(100, 102), embed: media(101, 103, { path: 'behind' }), popout: AD, site: AD };
+    const { load } = await relay(t, feeds);
+    await load();
+    feeds.main = AD;
+    feeds.popout = media(101, 106, { path: 'fresh' });
+    await delay(220);
+    const result = await load();
+    assert.match(result, /fresh\/106\.ts/);
+    assert.match(result, /#EXT-X-DISCONTINUITY\n/);
+    assert.doesNotMatch(result, /behind\/|adsquared/);
+});
+
+test('a cold preroll waits for verified live media and a later hold keeps known clean segments', async t => {
+    const feeds = { main: AD, embed: AD, popout: AD, site: AD };
+    const { url, load } = await relay(t, feeds);
+    assert.equal((await fetch(url)).status, 503);
+    feeds.embed = media(104, 106);
+    await delay(220);
+    assert.match(await load(), /#EXT-X-MEDIA-SEQUENCE:104/);
+    feeds.embed = AD;
+    await delay(220);
+    const held = await load();
+    assert.match(held, /live\/106\.ts/);
+    assert.doesNotMatch(held, /#EXT-X-TWITCH-PREFETCH|adsquared|#EXT-X-ENDLIST/);
+});
+
+test('ignores unverified prefetch boundaries, ad maps, and incompatible containers', async t => {
+    const feeds = { main: media(100, 102, { map: 'init.mp4' }).replace('#EXT-X-TWITCH-PREFETCH:',
+        '#EXT-X-PREFETCH-DISCONTINUITY\n#EXT-X-TWITCH-PREFETCH:'), embed: AD, popout: AD, site: AD };
+    const { load } = await relay(t, feeds);
+    assert.doesNotMatch(await load(), /#EXT-X-TWITCH-PREFETCH:/);
+    feeds.main = AD;
+    feeds.embed = media(103, 107);
+    feeds.popout = media(103, 108, { map: 'adsquared/init.mp4' });
+    await delay(220);
+    const result = await load();
+    assert.match(result, /live\/102\.ts/);
+    assert.doesNotMatch(result, /adsquared|live\/10[3-8]\.ts/);
+});
+
+test('only confirmed ads on the current solo stream drive the indicator', async t => {
+    const feeds = { main: media(100, 102), embed: AD, popout: AD, site: AD };
+    const updates = [];
+    const { load, resolve } = await relay(t, feeds, status => updates.push(status));
+    await load();
+    assert.deepEqual(updates, [], 'an ad on a standby feed is not a blocked ad');
+
+    feeds.main = AD;
+    feeds.embed = media(101, 105);
+    await delay(220);
+    assert.match(await load(), /live\/105\.ts/);
+    assert.deepEqual(updates, [{ blocking: true, session: 1 }]);
+
+    feeds.main = media(104, 107);
+    await delay(220);
+    await load();
+    assert.deepEqual(updates.at(-1), { blocking: false, session: 1 });
+
+    await resolve();
+    feeds.main = AD;
+    await delay(220);
+    await load();
+    const tile = await resolve('grid-tile');
+    await tile.load();
+    assert.equal(updates.length, 2, 'old sessions and grid tiles cannot light the solo indicator');
+});
+
+test('resumes on a dated live tail with sparse programme dates', async t => {
+    const liveSince = new Date(LIVE_AT + 104 * 2000).toISOString();
+    const firstAd = new Date(LIVE_AT + 102 * 2000).toISOString();
+    const marked = '#EXT-X-DATERANGE:ID="stitched-ad-test",CLASS="twitch-stitched-ad",START-DATE="' + firstAd + '",DURATION=4\n' +
+        '#EXT-X-DATERANGE:ID="live-test",CLASS="twitch-stream-source",START-DATE="' + liveSince + '",X-TV-TWITCH-STREAM-SOURCE="live"\n' +
+        '#EXTINF:2,Amazon|test\n' + CDN + '/adsquared/ad.ts\n#EXT-X-DISCONTINUITY\n';
+    const returned = media(104, 106, { hints: false })
+        .replace('#EXT-X-TWITCH-LIVE-SEQUENCE:', marked + '#EXT-X-TWITCH-LIVE-SEQUENCE:')
+        .replaceAll(/#EXT-X-PROGRAM-DATE-TIME:([^\n]+)\n/g, (tag, date) => date === liveSince ? tag : '');
+    const { load } = await relay(t, { main: returned, embed: AD, popout: AD, site: AD });
+    const result = await load();
+    assert.match(result, /#EXT-X-MEDIA-SEQUENCE:104/);
+    assert.match(result, /live\/106\.ts/);
+    assert.doesNotMatch(result, /adsquared|stitched-ad/);
+});
+
+test('rejects unexpected upstreams and local routes', async t => {
+    assert.equal(readMaster(master('main').replace('https://example.ttvnw.net', 'http://127.0.0.1')), null);
+    assert.equal(readMaster(master('main').replace('example.ttvnw.net', 'ttvnw.net.example.com')), null);
+    const { url } = await relay(t, { main: media(100, 102) });
+    assert.equal((await fetch(url + '/unknown')).status, 404);
+    assert.equal((await fetch(url, { method: 'POST' })).status, 404);
+});
+
+test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 5000 }, async () => {
+    const root = fileURLToPath(new URL('../', import.meta.url));
+    const runtime = fileURLToPath(new URL('../runtime/node.exe', import.meta.url));
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'path'));
+    const child = spawn(runtime, ['src/main.mjs'], { cwd: root, env: { ...env, PATH: '' }, windowsHide: true });
+    const exited = once(child, 'close');
+    const out = [];
+    child.stdout.on('data', chunk => out.push(chunk));
+    const message = (method, id, params) => {
+        const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+        return Buffer.concat([Buffer.from('Content-Length: ' + body.length + '\r\n\r\n'), body]);
+    };
+    const init = message('initialize', 1, { protocol_version: 1, plugin_id: 'community.mrcool-888.cleanfeed' });
+    child.stdin.write(init.subarray(0, 10));
+    child.stdin.end(Buffer.concat([init.subarray(10), message('initialized'), message('ping', 2),
+        message('shutdown', 3), message('exit')]));
+    assert.deepEqual(await exited, [0, null]);
+    const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.9', hooks: [] }, {}, null]);
+});

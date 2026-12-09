@@ -1,0 +1,23 @@
+id = "community.mrcool-888.cleanfeed"
+name = "Twitch CleanFeed"
+version = "1.2.9"
+author = "MrCool-888"
+tier = "C"
+description = "Filters ads from Twitch live playlists and switches to clean playback feeds on the same player."
+host_min = "8.10.0"
+homepage = "https://github.com/MrCool-888/streamnook-cleanfeed"
+
+[runtime]
+kind = "process"
+entry = "runtime/node.exe"
+args = ["src/main.mjs"]
+transport = "stdio"
+ui_entry = "src/ui.mjs"
+
+[capabilities]
+network = "external"
+
+[contributes]
+actions = ["playback.resolve"]
+provides = ["playback.resolve"]
+status = ["cleanfeed.ad-status"]

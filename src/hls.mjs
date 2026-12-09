@@ -1,0 +1,296 @@
+// Adapted from Twitch CleanFeed v1.2.7 (c169fc6). SPDX-License-Identifier: GPL-3.0-only
+// See NOTICE for the HLS and LiveWindow upstream attribution.
+
+const MAX_SEQUENCE = Number.MAX_SAFE_INTEGER - 256;
+function attributes(input) {
+    const result = Object.create(null);
+    let start = 0, quoted = false;
+    for (let i = 0; i <= input.length; i++) {
+        if (input[i] === '"') quoted = !quoted;
+        if (i !== input.length && (input[i] !== ',' || quoted)) continue;
+        const part = input.slice(start, i).trim(), equals = part.indexOf('=');
+        if (equals <= 0) throw new Error('Malformed HLS attributes');
+        const key = part.slice(0, equals).trim();
+        let value = part.slice(equals + 1);
+        if (value.startsWith('"')) {
+            if (!value.endsWith('"') || value.length < 2) throw new Error('Unclosed HLS string');
+            value = value.slice(1, -1);
+        }
+        if (Object.hasOwn(result, key)) throw new Error('Duplicate HLS attribute');
+        result[key] = value;
+        start = i + 1;
+    }
+    if (quoted) throw new Error('Unclosed HLS attributes');
+    return result;
+}
+function resolve(base, relative) {
+    const url = new URL(relative, base), host = url.hostname.toLowerCase();
+    const allowed = ['ttvnw.net', 'jtvnw.net', 'twitch.tv'].some(root => host === root || host.endsWith('.' + root));
+    if (url.protocol !== 'https:' || url.username || url.password ||
+        (url.port && url.port !== '443') || !allowed) throw new Error('Unsupported media host');
+    return url.href;
+}
+function sequence(value) {
+    if (!/^\d+$/.test(value)) throw new Error('Invalid broadcast sequence');
+    const n = Number(value);
+    if (!Number.isSafeInteger(n) || n > MAX_SEQUENCE) throw new Error('Invalid broadcast sequence');
+    return n;
+}
+function adTitle(title, live) {
+    const label = title.trim();
+    return /^(?:(?:amazon|dcm)(?:$|\|)|ad(?:$|[-_ ]))/i.test(label) ||
+        (live && label !== '' && label.toLowerCase() !== 'live');
+}
+function hasAdTags(text, live) {
+    if (/^[\t ]*#EXT-X-CUE-OUT/m.test(text)) return true;
+    for (const [, label] of text.matchAll(/^[\t ]*#EXTINF:[^,\r\n]*,([^\r\n]*)/gm)) {
+        if (adTitle(label, live)) return true;
+    }
+    for (const [, range] of text.matchAll(/^[\t ]*#EXT-X-DATERANGE:([^\r\n]*)/gm)) {
+        if (/stitched-ad|twitch-stitched|X-TV-TWITCH-AD/.test(range)) return true;
+        // MAF metadata can accompany live video. A creative ID in STREAM-SOURCE identifies ad media.
+        if (live && /(?:^|,)CLASS="twitch-stream-source"(?:,|$)/.test(range)) {
+            const source = /(?:^|,)X-TV-TWITCH-STREAM-SOURCE="([^"]*)"/.exec(range);
+            if (source && source[1].toLowerCase() !== 'live') return true;
+        }
+    }
+    return false;
+}
+function adResource(uri) {
+    return /\/(?:adsquared|_404|processing)\//.test(new URL(uri).pathname);
+}
+function parse(text, base, knownLive = false) {
+    const live = knownLive || /^[\t ]*#EXT-X-TWITCH-LIVE-SEQUENCE:/m.test(text);
+    const out = { variants: [], segments: [], hints: [], ads: hasAdTags(text, live), ended: false,
+        targetDuration: 2, version: 3, mediaSequence: null, supported: text.startsWith('#EXTM3U') };
+    if (text.length > 512 * 1024) { out.supported = false; return out; }
+    let seq = null, date = -1, duration = 0, map = null, variant = null, variantTag = null;
+    let discontinuity = false, cueOut = false, adSegment = false, labeledLive = false, prefetchDiscontinuity = false;
+    const value = line => line.slice(line.indexOf(':') + 1);
+    try {
+        for (const raw of text.split('\n')) {
+            const line = raw.trim();
+            if (!line) continue;
+            if (line.startsWith('#EXT-X-STREAM-INF:')) {
+                variant = attributes(value(line));
+                variantTag = line;
+            }
+            else if (line.startsWith('#EXT-X-VERSION:')) out.version = Number(value(line));
+            else if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) out.mediaSequence = sequence(value(line));
+            else if (line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) seq = sequence(value(line));
+            else if (line === '#EXT-X-DISCONTINUITY') { seq = null; date = -1; discontinuity = true; }
+            else if (line.startsWith('#EXT-X-CUE-OUT')) { cueOut = true; out.ads = true; }
+            else if (line.startsWith('#EXT-X-CUE-IN')) cueOut = false;
+            else if (line === '#EXT-X-PREFETCH-DISCONTINUITY') prefetchDiscontinuity = true;
+            else if (line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+                const uri = resolve(base, value(line));
+                const blocked = cueOut || adResource(uri);
+                if (blocked) out.ads = true;
+                if (!blocked && !prefetchDiscontinuity) out.hints.push({ liveSequence: seq, uri, map });
+                if (seq !== null) seq++;
+            } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                date = Date.parse(value(line));
+                if (!Number.isFinite(date)) throw new Error('Invalid program date');
+            } else if (line.startsWith('#EXT-X-TARGETDURATION:')) out.targetDuration = Number(value(line));
+            else if (line.startsWith('#EXTINF:')) {
+                const parts = value(line).split(',');
+                const title = parts.slice(1).join(',').trim();
+                duration = Number(parts[0]);
+                labeledLive = title.toLowerCase() === 'live';
+                adSegment = cueOut || adTitle(title, live);
+                if (adSegment) out.ads = true;
+            } else if (line.startsWith('#EXT-X-MAP:')) {
+                const attrs = attributes(value(line));
+                if (!attrs.URI || attrs.BYTERANGE) throw new Error('Unsupported initialization map');
+                map = resolve(base, attrs.URI);
+                if (adResource(map)) out.ads = true;
+            } else if (line.startsWith('#EXT-X-KEY:') && attributes(value(line)).METHOD !== 'NONE') out.supported = false;
+            else if (/^#EXT-X-(?:BYTERANGE|PART|SKIP|PRELOAD-HINT|SESSION-KEY|DEFINE):/.test(line)) out.supported = false;
+            else if (line === '#EXT-X-ENDLIST') out.ended = true;
+            else if (line.startsWith('#EXT-X-DATERANGE:')) {
+                attributes(value(line));
+            } else if (!line.startsWith('#')) {
+                const uri = resolve(base, line);
+                if (variant) {
+                    const [width, height] = (variant.RESOLUTION || '0x0').split('x').map(Number);
+                    const fps = Number(variant['FRAME-RATE'] || 0), bandwidth = Number(variant.BANDWIDTH || 0);
+                    const codec = (variant.CODECS || '').toLowerCase().split(',').map(c => c.trim())
+                        .find(c => /^(?:avc1|hvc1|hev1|av01)/.test(c));
+                    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 0 || height < 0 ||
+                        width > 8192 || height > 8192 || !Number.isFinite(fps) || fps < 0 || fps > 240 ||
+                        !Number.isFinite(bandwidth) || bandwidth < 0 || (height > 0 && !codec)) throw new Error('Unsupported rendition');
+                    out.variants.push({ uri, width, height, frameRate: fps, bandwidth, codec: codec?.slice(0, 4) || variant.CODECS || '',
+                        attributes: variant, tag: variantTag });
+                    variant = null;
+                } else {
+                    if (!(duration > 0 && duration <= 60) || !Number.isFinite(duration)) throw new Error('Invalid segment duration');
+                    const blocked = adSegment || adResource(uri) || !!(map && adResource(map));
+                    if (blocked) out.ads = true;
+                    out.segments.push({ liveSequence: blocked ? null : seq, uri, duration, map, date, discontinuity, labeledLive });
+                    if (seq !== null) seq++;
+                    // A programme date also anchors following contiguous live segments.
+                    date = date >= 0 && !blocked && seq !== null ? date + Math.round(duration * 1000) : -1;
+                    duration = 0; discontinuity = false; adSegment = false;
+                }
+            }
+        }
+    } catch { out.supported = false; }
+    if (!Number.isInteger(out.targetDuration) || out.targetDuration < 1 || out.targetDuration > 60 ||
+        !Number.isInteger(out.version) || out.version < 1 || out.version > 20 || out.variants.length > 64 ||
+        out.segments.length > 256 || out.hints.length > 8 || variant || duration !== 0) out.supported = false;
+    return out;
+}
+function recoverLiveTail(playlist, text) {
+    if (!playlist.ads || !playlist.supported || !playlist.segments.at(-1)?.labeledLive ||
+        /^[\t ]*#EXT-X-CUE-OUT/m.test(text)) return playlist;
+
+    let adEnd = -1, lastAdSource = -1, liveSince = -1;
+    for (const [, range] of text.matchAll(/^[\t ]*#EXT-X-DATERANGE:([^\r\n]*)/gm)) {
+        const attrs = attributes(range.trim());
+        if (attrs.CLASS === 'twitch-stitched-ad') {
+            const start = Date.parse(attrs['START-DATE']);
+            const end = attrs['END-DATE'] ? Date.parse(attrs['END-DATE']) : start + Math.round(Number(attrs.DURATION) * 1000);
+            if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return playlist;
+            adEnd = Math.max(adEnd, end);
+            const podSeconds = Number(attrs['X-TV-TWITCH-AD-POD-FILLED-DURATION']);
+            if (attrs['X-TV-TWITCH-AD-POD-POSITION'] === '0' && Number.isFinite(podSeconds) && podSeconds > 0) {
+                adEnd = Math.max(adEnd, start + Math.round(podSeconds * 1000));
+            }
+        } else if (attrs.CLASS === 'twitch-stream-source') {
+            const start = Date.parse(attrs['START-DATE']);
+            const source = attrs['X-TV-TWITCH-STREAM-SOURCE'];
+            if (!Number.isFinite(start) || !source) return playlist;
+            if (source === 'live') liveSince = Math.max(liveSince, start);
+            else lastAdSource = Math.max(lastAdSource, start);
+        } else if (attrs.CLASS !== 'twitch-ad-quartile' && /stitched-ad|twitch-stitched|X-TV-TWITCH-AD/.test(range)) {
+            return playlist;
+        }
+    }
+    if (adEnd < 0 || liveSince < adEnd || liveSince <= lastAdSource) return playlist;
+
+    // Twitch keeps the old ad in the rolling playlist after it publishes dated live segments again.
+    const lastUnverified = playlist.segments.findLastIndex(segment =>
+        !segment.labeledLive || segment.liveSequence === null || segment.date < liveSince ||
+        (segment.map && adResource(segment.map)));
+    const segments = playlist.segments.slice(lastUnverified + 1);
+    return segments.length ? { ...playlist, ads: false, segments, hints: [] } : playlist;
+}
+
+function sameResource(first, second) {
+    if (first === second) return true;
+    if (!first || !second) return false;
+    const a = new URL(first), b = new URL(second);
+    return a.origin === b.origin && a.pathname === b.pathname;
+}
+
+class LiveWindow {
+    constructor() {
+        this.window = [];
+        this.hints = [];
+        this.emittedHints = new Map();
+        this.lastLive = null;
+        this.nextDate = -1;
+        this.discontinuities = 0;
+        this.seconds = 0;
+        this.version = 3;
+        this.targetDuration = 0;
+        this.source = null;
+        this.ended = false;
+    }
+
+    forgetHints(source) {
+        if (this.source === source) this.hints = [];
+        for (const [number, hint] of this.emittedHints) {
+            if (hint.source === source) this.emittedHints.delete(number);
+        }
+    }
+
+    compatible(playlist) {
+        const last = this.window.at(-1);
+        return !last || playlist.segments.every(segment => segment.liveSequence <= last.sequence ||
+            (!!last.segment.map === !!segment.map && Math.round(segment.duration) <= this.targetDuration));
+    }
+
+    accept(playlist, source) {
+        if (!playlist.supported || playlist.ads || !playlist.segments.length ||
+            playlist.segments.some(segment => segment.liveSequence === null)) return false;
+        const last = this.window.at(-1);
+        const edge = playlist.segments.at(-1).liveSequence;
+        if (last && (edge < last.sequence || (edge === last.sequence && this.source !== source))) return false;
+        const overlap = last && playlist.segments.find(segment => segment.liveSequence === last.sequence);
+        // Playback contexts sometimes name the same media with different signatures.
+        const sameMedia = overlap && sameResource(overlap.uri, last.segment.uri) &&
+            sameResource(overlap.map, last.segment.map) && Math.abs(overlap.duration - last.segment.duration) < 0.02;
+        this.version = Math.max(this.version, playlist.version);
+        for (let segment of playlist.segments) {
+            const number = segment.liveSequence;
+            if (this.lastLive !== null && number <= this.lastLive) continue;
+            const gap = this.lastLive !== null && number !== this.lastLive + 1;
+            if (gap) {
+                for (const item of this.window) if (item.discontinuity) this.discontinuities++;
+                this.window.length = 0;
+                this.seconds = 0;
+                if (segment.date >= 0) this.nextDate = Math.max(this.nextDate, segment.date);
+            }
+            if (this.nextDate < 0 && segment.date >= 0) this.nextDate = segment.date;
+            const frozen = this.emittedHints.get(number);
+            if (frozen && sameResource(frozen.uri, segment.uri) && sameResource(frozen.map, segment.map)) {
+                segment = { ...segment, uri: frozen.uri };
+            }
+            const previous = this.window[this.window.length - 1];
+            const boundary = gap || !!previous && (segment.discontinuity ||
+                (previous.source !== source && !sameMedia) || !sameResource(previous.segment.map, segment.map));
+            this.window.push({ sequence: number, segment, source, date: this.nextDate, discontinuity: boundary });
+            if (this.nextDate >= 0) this.nextDate += Math.round(segment.duration * 1000);
+            this.seconds += segment.duration;
+            while (this.window.length > 1 && (this.window.length > 60 || this.seconds - this.window[0].segment.duration >= 30)) {
+                const removed = this.window.shift();
+                this.seconds -= removed.segment.duration;
+                if (removed.discontinuity) this.discontinuities++;
+            }
+            this.lastLive = number;
+            this.targetDuration = Math.max(1, this.targetDuration, Math.round(segment.duration));
+        }
+        this.source = source;
+        this.ended = playlist.ended;
+        this.hints = playlist.hints;
+        for (const number of this.emittedHints.keys()) {
+            if (number <= this.lastLive) this.emittedHints.delete(number);
+        }
+        return true;
+    }
+
+    render(withHints) {
+        const first = this.window[0];
+        if (!first) return null;
+        const version = this.window.some(item => item.segment.map) ? Math.max(6, this.version) : this.version;
+        const lines = ['#EXTM3U', '#EXT-X-VERSION:' + version, '#EXT-X-TARGETDURATION:' + this.targetDuration,
+            '#EXT-X-MEDIA-SEQUENCE:' + first.sequence, '#EXT-X-DISCONTINUITY-SEQUENCE:' + this.discontinuities];
+        let lastMap = null;
+        for (const item of this.window) {
+            if (item.discontinuity) lines.push('#EXT-X-DISCONTINUITY');
+            if (item === first || item.discontinuity) lines.push('#EXT-X-TWITCH-LIVE-SEQUENCE:' + item.sequence);
+            if (item.segment.map && (item.segment.map !== lastMap || item.discontinuity)) lines.push('#EXT-X-MAP:URI="' + item.segment.map + '"');
+            lastMap = item.segment.map;
+            if (item.date >= 0) lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(item.date).toISOString());
+            lines.push('#EXTINF:' + item.segment.duration + ',live', item.segment.uri);
+        }
+        const last = this.window[this.window.length - 1];
+        if (withHints && !this.ended) {
+            for (let number = last.sequence + 1; number <= last.sequence + 2; number++) {
+                const hint = this.hints.find(hint => hint.liveSequence === number);
+                if (!hint || !sameResource(hint.map, last.segment.map)) break;
+                const emitted = this.emittedHints.get(number);
+                // Keep the URL that the host may already have opened for this sequence.
+                const advertised = emitted?.source === this.source && sameResource(emitted.uri, hint.uri) ? emitted :
+                    { ...hint, source: this.source };
+                this.emittedHints.set(number, advertised);
+                lines.push('#EXT-X-TWITCH-PREFETCH:' + advertised.uri);
+            }
+        }
+        if (this.ended) lines.push('#EXT-X-ENDLIST');
+        return lines.join('\n') + '\n';
+    }
+}
+
+export { parse, recoverLiveTail, attributes, resolve, LiveWindow };
