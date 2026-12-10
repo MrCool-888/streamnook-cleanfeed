@@ -32,7 +32,7 @@ async function relay(t, feeds, onAdStatus) {
     const server = await startPlaybackServer({
         onAdStatus,
         loadMaster: async (_channel, context) => readMaster(master(context)),
-        readText: async url => ({ url, text: feeds[new URL(url).pathname.slice(1, -5)] }),
+        readText: async url => ({ url, text: await feeds[new URL(url).pathname.slice(1, -5)] }),
     });
     t.after(() => server.close());
     async function resolve(streamId = 'solo') {
@@ -116,7 +116,7 @@ test('ignores unverified prefetch boundaries, ad maps, and incompatible containe
 });
 
 test('only confirmed ads on the current solo stream drive the indicator', async t => {
-    const feeds = { main: media(100, 102), embed: AD, popout: AD, site: AD };
+    const feeds = { main: media(100, 102), embed: AD, popout: AD, site: media(100, 102) };
     const updates = [];
     const { load, resolve } = await relay(t, feeds, status => updates.push(status));
     await load();
@@ -148,6 +148,31 @@ test('only confirmed ads on the current solo stream drive the indicator', async 
     const tile = await resolve('grid-tile');
     await tile.load();
     assert.equal(updates.length, count, 'old sessions and grid tiles cannot light the solo indicator');
+});
+
+test('detects a website preroll without waiting for it or replacing the clean host feed', { timeout: 5000 }, async t => {
+    const site = Promise.withResolvers();
+    const blocked = Promise.withResolvers();
+    const cleared = Promise.withResolvers();
+    const feeds = { main: media(100, 102), embed: media(100, 102), site: site.promise };
+    const updates = [];
+    const { load } = await relay(t, feeds, status => {
+        updates.push(status);
+        (status.blocking ? blocked : cleared).resolve(status);
+    });
+    assert.match(await load(), /live\/102\.ts/);
+    assert.deepEqual(updates, []);
+    site.resolve(AD);
+    assert.deepEqual(await blocked.promise, { blocking: true, session: 1 });
+
+    feeds.main = media(102, 104);
+    feeds.site = media(102, 104);
+    await delay(220);
+    assert.match(await load(), /live\/104\.ts/);
+    assert.equal(updates.at(-1).blocking, true, 'a clean host refresh does not clear ongoing website ad evidence');
+    await delay(2000);
+    await load();
+    assert.deepEqual(await cleared.promise, { blocking: false, session: 1 });
 });
 
 test('resumes on a dated live tail with sparse programme dates', async t => {
@@ -192,5 +217,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 3), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.11', hooks: [] }, {}, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.12', hooks: [] }, {}, null]);
 });

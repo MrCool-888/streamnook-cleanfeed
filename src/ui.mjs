@@ -14,7 +14,11 @@ function mountBadge(isBlocking) {
     badge.className = 'chrome-glaze chrome-glaze--frosted';
     badge.setAttribute('role', 'status');
     Object.assign(badge.style, {
-        padding: '4px 7px',
+        alignSelf: 'stretch',
+        display: 'inline-flex',
+        alignItems: 'center',
+        minHeight: '2rem',
+        paddingInline: '8px',
         color: 'var(--color-text-primary)',
         fontSize: '11px',
         fontWeight: '600',

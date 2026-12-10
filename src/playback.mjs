@@ -8,6 +8,8 @@ import { publicMaster, readMaster, twitchText } from './twitch.mjs';
 const BACKUPS = ['embed', 'popout', 'site'];
 const MAX_SESSIONS = 48;
 const SAMPLE_MAX_AGE = 1200;
+const SITE_CHECK_INTERVAL = 2000;
+const AD_EVIDENCE_MAX_AGE = 6000;
 
 function chooseVariant(master, target) {
     const audio = variant => variant.attributes.CODECS?.split(',').find(codec => codec.trim().startsWith('mp4a'))?.trim();
@@ -42,7 +44,7 @@ class MediaLane {
         this.reportAds = reportAds;
         this.window = new LiveWindow();
         this.feeds = new Map(['main', ...BACKUPS.filter(context => context !== session.primaryContext)]
-            .map(context => [context, { context, attemptAt: -Infinity, sample: null, pending: null }]));
+            .map(context => [context, { context, attemptAt: -Infinity, adSeenAt: -Infinity, sample: null, pending: null }]));
         this.lastAdvanceAt = -Infinity;
     }
 
@@ -66,8 +68,10 @@ class MediaLane {
         try {
             const { text, url } = await this.readText(variant.uri, this.session.signal);
             const playlist = recoverLiveTail(parse(text, url, true), text);
-            if (main && (playlist.ads || (playlist.supported && playlist.segments.length))) {
-                this.reportAds(playlist.ads);
+            if ((main || context === 'site') && (playlist.ads || (playlist.supported && playlist.segments.length))) {
+                const now = performance.now();
+                feed.adSeenAt = playlist.ads ? now : -Infinity;
+                this.reportAds([...this.feeds.values()].some(other => now - other.adSeenAt < AD_EVIDENCE_MAX_AGE));
             }
             if (playlist.ads) this.window.forgetHints(feed.context);
             if (!playlist.supported || playlist.ads || (!main && playlist.ended) ||
@@ -105,10 +109,13 @@ class MediaLane {
         return this.window.render(true);
     }
 
-    async update() {
+    async update(checkSite) {
         const main = this.refresh(this.feeds.get('main'));
         const warm = this.feeds.get('embed') ?? this.feeds.get('popout');
         this.refresh(warm, 1100);
+        const site = this.feeds.get('site');
+        // The host often uses an embed feed even when the normal Twitch site has a preroll.
+        if (checkSite && site) this.refresh(site, SITE_CHECK_INTERVAL);
         const primary = await main;
         if (this.usable(primary, performance.now())) return this.publish(primary);
 
@@ -133,8 +140,8 @@ class MediaLane {
         return this.publish(chosen ?? freshest);
     }
 
-    playlist() {
-        if (!this.pending) this.pending = this.update().finally(() => { this.pending = null; });
+    playlist(checkSite) {
+        if (!this.pending) this.pending = this.update(checkSite).finally(() => { this.pending = null; });
         return this.pending;
     }
 }
@@ -215,7 +222,7 @@ async function startPlaybackServer({ loadMaster = publicMaster, readText = twitc
                     }
                 }));
             }
-            const body = await session.lanes.get(index).playlist();
+            const body = await session.lanes.get(index).playlist(session.soloId === currentSolo);
             response.writeHead(body ? 200 : 503, {
                 'Content-Type': 'application/vnd.apple.mpegurl',
                 'Cache-Control': 'no-store',
