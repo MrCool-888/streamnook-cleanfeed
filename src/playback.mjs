@@ -178,6 +178,7 @@ async function startPlaybackServer({ loadMaster = publicMaster, readText = twitc
     const sessions = new Map();
     const shutdown = new AbortController();
     let currentSolo = 0;
+    let nextSolo = 0;
     let blockingAds = false;
     let lastStatusAt = -Infinity;
 
@@ -199,6 +200,11 @@ async function startPlaybackServer({ loadMaster = publicMaster, readText = twitc
             if (request.method !== 'GET' || request.headers.host !== authority || !target) {
                 response.writeHead(404).end();
                 return;
+            }
+            // The host may resolve a replacement before it consumes that stream.
+            if (session.soloId !== null && session.soloId > currentSolo) {
+                currentSolo = session.soloId;
+                reportAds(false);
             }
             session.touched = performance.now();
             session.activeLane = index;
@@ -233,8 +239,7 @@ async function startPlaybackServer({ loadMaster = publicMaster, readText = twitc
             const channel = typeof args?.channel === 'string' ? args.channel.toLowerCase() : '';
             if (!/^[a-z0-9_]{1,25}$/.test(channel) || typeof args?.stream_id !== 'string' ||
                 !args.stream_id.length || args.stream_id.length > 128 || shutdown.signal.aborted) return { declined: true };
-            const soloId = args.stream_id === 'solo' ? ++currentSolo : null;
-            if (soloId !== null) reportAds(false);
+            const soloId = args.stream_id === 'solo' ? ++nextSolo : null;
             const controller = new AbortController();
             const signal = AbortSignal.any([controller.signal, shutdown.signal]);
             const lookup = context => loadMaster(channel, context, signal);

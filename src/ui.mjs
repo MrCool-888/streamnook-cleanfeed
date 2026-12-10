@@ -11,19 +11,17 @@ function readPreference() {
 function mountBadge(isBlocking) {
     const badge = document.createElement('div');
     badge.dataset.cleanfeedAdStatus = '';
-    badge.className = 'glass-badge';
+    badge.className = 'chrome-glaze chrome-glaze--frosted';
     badge.setAttribute('role', 'status');
     Object.assign(badge.style, {
         padding: '4px 7px',
-        color: 'white',
+        color: 'var(--color-text-primary)',
         fontSize: '11px',
         fontWeight: '600',
         flexShrink: '0',
         pointerEvents: 'none',
     });
 
-    let activePlayer;
-    let pulseBeforeSwap = -1;
     function position() {
         // The native row mounts and unmounts with the player menu.
         const row = document.querySelector('.video-player-container > .subscribe-overlay');
@@ -31,11 +29,7 @@ function mountBadge(isBlocking) {
             badge.remove();
             return;
         }
-        const player = row.parentElement;
-        const { blocking, pulse } = isBlocking();
-        if (activePlayer && player !== activePlayer) pulseBeforeSwap = pulse;
-        activePlayer = player;
-        const message = blocking && pulse > pulseBeforeSwap ? 'Blocking ads' : 'No ads detected';
+        const message = isBlocking() ? 'Blocking ads' : 'No ads detected';
         if (badge.textContent !== message) badge.textContent = message;
         if (row.firstElementChild !== badge) row.prepend(badge);
     }
@@ -53,7 +47,6 @@ export function activate(api) {
     const { SettingsRow, Toggle } = api.components;
     const subscribers = new Set();
     let state = { enabled: readPreference(), adSession: null };
-    let adPulse = 0;
     let expiration;
 
     function update(changes) {
@@ -84,7 +77,6 @@ export function activate(api) {
             payload.value.session : null;
         window.clearTimeout(expiration);
         if (session !== null) {
-            adPulse++;
             update({ adSession: session });
             expiration = window.setTimeout(() => update({ adSession: null }), 8000);
         } else {
@@ -105,7 +97,7 @@ export function activate(api) {
         Component: function CleanFeedStatus() {
             const { enabled } = useStatus();
             useEffect(() => enabled
-                ? mountBadge(() => ({ blocking: state.adSession !== null, pulse: adPulse }))
+                ? mountBadge(() => state.adSession !== null)
                 : undefined, [enabled]);
             return null;
         },

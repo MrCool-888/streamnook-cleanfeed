@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { startPlaybackServer } from './playback.mjs';
 
-const VERSION = '1.2.10';
+const VERSION = '1.2.11';
 const FRAME_LIMIT = 4 * 1024 * 1024;
 
 async function* readFrames(input) {

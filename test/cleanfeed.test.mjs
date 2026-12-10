@@ -133,13 +133,21 @@ test('only confirmed ads on the current solo stream drive the indicator', async 
     await load();
     assert.deepEqual(updates.at(-1), { blocking: false, session: 1 });
 
-    await resolve();
+    const replacement = await resolve();
     feeds.main = AD;
+    await delay(220);
+    await load();
+    assert.deepEqual(updates.at(-1), { blocking: true, session: 1 },
+        'resolving a stream without consuming its media must not silence the active stream');
+
+    await replacement.load();
+    assert.deepEqual(updates.slice(-2), [{ blocking: false, session: 2 }, { blocking: true, session: 2 }]);
+    const count = updates.length;
     await delay(220);
     await load();
     const tile = await resolve('grid-tile');
     await tile.load();
-    assert.equal(updates.length, 2, 'old sessions and grid tiles cannot light the solo indicator');
+    assert.equal(updates.length, count, 'old sessions and grid tiles cannot light the solo indicator');
 });
 
 test('resumes on a dated live tail with sparse programme dates', async t => {
@@ -184,5 +192,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 3), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.10', hooks: [] }, {}, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.11', hooks: [] }, {}, null]);
 });
