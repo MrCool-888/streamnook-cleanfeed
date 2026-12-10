@@ -7,7 +7,7 @@ A desktop StreamNook plugin for Twitch live playback. It keeps StreamNook's qual
 In **Marketplace → Sources → Add source**, enter this URL and confirm the signing key fingerprint shown by StreamNook:
 
 ```text
-https://raw.githubusercontent.com/MrCool-888/streamnook-cleanfeed/main/index.json
+https://raw.githubusercontent.com/MrCool-888/streamnook-cleanfeed/refs/heads/main/index.json
 ```
 
 Open **Discover**, install **Twitch CleanFeed** from **Twitch CleanFeed by MrCool-888**, then enable it under **Installed**. Disable an existing local copy before installing from the source.
