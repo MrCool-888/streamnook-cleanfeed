@@ -7,7 +7,9 @@ import { publicMaster, readMaster, twitchText } from './twitch.mjs';
 
 const BACKUPS = ['embed', 'popout', 'site'];
 const MAX_SESSIONS = 48;
-const SAMPLE_MAX_AGE = 1200;
+const SAMPLE_MAX_AGE = 2000;
+const HANDOFF_BUDGET = 250;
+const STARTUP_BACKUP_BUDGET = 1300;
 const SITE_CHECK_INTERVAL = 2000;
 const AD_EVIDENCE_MAX_AGE = 6000;
 
@@ -111,21 +113,32 @@ class MediaLane {
 
     async update(checkSite) {
         const main = this.refresh(this.feeds.get('main'));
-        const warm = this.feeds.get('embed') ?? this.feeds.get('popout');
-        this.refresh(warm, 1100);
+        const activeBackup = this.window.source === 'main' ? null : this.feeds.get(this.window.source);
+        const warm = activeBackup ?? this.feeds.get('embed') ?? this.feeds.get('popout');
+        const warming = this.refresh(warm, 1100);
         const site = this.feeds.get('site');
         // The host often uses an embed feed even when the normal Twitch site has a preroll.
         if (checkSite && site) this.refresh(site, SITE_CHECK_INTERVAL);
-        const primary = await main;
+        const deadline = this.window.lastLive === null ? null : delay(HANDOFF_BUDGET, undefined, { ref: false });
+        const handoff = async () => {
+            const advances = sample => this.usable(sample, performance.now()) &&
+                sample.edge.liveSequence > this.window.lastLive &&
+                (sample.context === this.window.source || fullQuality(sample.variant, this.target));
+            if (advances(warm.sample)) return warm.sample;
+            const sample = await warming;
+            return advances(sample) ? sample : main;
+        };
+        // While the main request is pending, a verified warm feed can keep the existing player moving.
+        const primary = deadline ? await Promise.race([main, deadline.then(handoff)]) : await main;
         if (this.usable(primary, performance.now())) return this.publish(primary);
 
         const backups = [...this.feeds.values()].filter(feed => feed.context !== 'main');
         const reads = backups.map(feed => this.refresh(feed));
         const activeIndex = backups.findIndex(feed => feed.context === this.window.source);
-        // Give contemporaneous feeds a brief chance to reach the edge at a handoff.
-        const budget = this.window.lastLive === null ? 1300 : 250;
+        // Give other compatible feeds a brief chance to reach the edge if the warmed feed cannot take over.
         const all = Promise.all(reads);
         const ready = reads[activeIndex]?.then(sample => this.usable(sample, performance.now()) ? sample : all) ?? all;
+        const budget = deadline ? HANDOFF_BUDGET : STARTUP_BACKUP_BUDGET;
         await Promise.race([ready, delay(budget, undefined, { ref: false })]);
         const now = performance.now();
         const candidates = backups.map(feed => feed.sample).filter(sample => this.usable(sample, now));
@@ -277,7 +290,8 @@ async function startPlaybackServer({ loadMaster = publicMaster, readText = twitc
             master.variants.forEach((variant, index) => {
                 lines.push(variant.tag, base + '/' + route + '/' + index + '.m3u8');
             });
-            return { master: lines.join('\n') + '\n', base };
+            // StreamNook uses the label as playback provenance in its native notice.
+            return { master: lines.join('\n') + '\n', base, region: 'CleanFeed' };
         },
         async close() {
             reportAds(false);

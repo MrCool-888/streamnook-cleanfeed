@@ -2,10 +2,60 @@
 const PREFERENCE = 'streamnook.cleanfeed.showAdStatus';
 const STATUS_SLOT = 'cleanfeed.ad-status';
 const TOGGLE_LABEL = 'Show ad status';
+const PLAYER_CONTAINER = '.video-player-container';
+const HOST_TITLE = 'Ad-free via plugin';
+// StreamNook includes the resolver's provenance label in its own notice.
+const HOST_DETAIL = 'An installed plugin resolved this stream through CleanFeed.';
+const CLEANFEED_TITLE = 'Ad-free via CleanFeed';
+const CLEANFEED_DETAIL = 'CleanFeed resolved this stream';
 
 function readPreference() {
     try { return localStorage.getItem(PREFERENCE) === 'true'; }
     catch { return false; }
+}
+
+function paragraphText(element) {
+    const text = element?.firstChild;
+    return element?.tagName === 'P' && text?.nodeType === 3 && element.lastChild === text ? text : null;
+}
+
+function mountResolutionNotice() {
+    const branded = new Map();
+    function restore(title, detail) {
+        if (title.data === CLEANFEED_TITLE) title.data = HOST_TITLE;
+        if (detail.data === CLEANFEED_DETAIL) detail.data = HOST_DETAIL;
+    }
+    function refresh() {
+        for (const [title, detail] of branded) {
+            if (title.isConnected && detail.isConnected && title.parentElement?.nextElementSibling === detail.parentElement &&
+                title.data === CLEANFEED_TITLE && detail.data === CLEANFEED_DETAIL) continue;
+            restore(title, detail);
+            branded.delete(title);
+        }
+        for (const paragraph of document.querySelectorAll(PLAYER_CONTAINER + ' p')) {
+            const title = paragraphText(paragraph);
+            if (title?.data !== HOST_TITLE) continue;
+            const detail = paragraphText(paragraph.nextElementSibling);
+            if (detail?.data !== HOST_DETAIL) continue;
+            branded.set(title, detail);
+            title.data = CLEANFEED_TITLE;
+            detail.data = CLEANFEED_DETAIL;
+        }
+    }
+    const observer = new MutationObserver(records => {
+        if (records.some(({ target, addedNodes }) => {
+            const element = target.nodeType === 3 ? target.parentElement : target;
+            return element?.closest?.(PLAYER_CONTAINER) || Array.from(addedNodes).some(node =>
+                node.matches?.(PLAYER_CONTAINER) || node.querySelector?.(PLAYER_CONTAINER));
+        })) refresh();
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    refresh();
+    return () => {
+        observer.disconnect();
+        for (const [title, detail] of branded) restore(title, detail);
+        branded.clear();
+    };
 }
 
 function mountBadge(isBlocking) {
@@ -28,7 +78,7 @@ function mountBadge(isBlocking) {
 
     function position() {
         // The native row mounts and unmounts with the player menu.
-        const row = document.querySelector('.video-player-container > .subscribe-overlay');
+        const row = document.querySelector(PLAYER_CONTAINER + ' > .subscribe-overlay');
         if (!row) {
             badge.remove();
             return;
@@ -52,6 +102,7 @@ export function activate(api) {
     const subscribers = new Set();
     let state = { enabled: readPreference(), adSession: null };
     let expiration;
+    const stopResolutionNotice = mountResolutionNotice();
 
     function update(changes) {
         if (Object.keys(changes).every(key => changes[key] === state[key])) return;
@@ -108,6 +159,7 @@ export function activate(api) {
     });
 
     return () => {
+        stopResolutionNotice();
         window.clearTimeout(expiration);
         window.removeEventListener('storage', onStorage);
     };

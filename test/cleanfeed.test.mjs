@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import { startPlaybackServer } from '../src/playback.mjs';
 import { readMaster } from '../src/twitch.mjs';
@@ -46,6 +48,7 @@ async function relay(t, feeds, onAdStatus) {
 test('the Source playlist advances through an ad and back on one URL with the same clock', async t => {
     const feeds = { main: media(100, 102), embed: media(100, 102), popout: AD, site: AD };
     const { result, load } = await relay(t, feeds);
+    assert.equal(result.region, 'CleanFeed');
     assert.match(result.master, /1080p60 \(source\)/);
     assert.match(result.master, /RESOLUTION=1920x1080,FRAME-RATE=60/);
     assert.doesNotMatch(result.master, /ttvnw\.net/);
@@ -72,6 +75,26 @@ test('the Source playlist advances through an ad and back on one URL with the sa
     assert.match(resumed, /live\/106\.ts\?session=returned/);
     assert.match(resumed, new RegExp(new Date(LIVE_AT + 106 * 2000).toISOString().replace('.', '\\.')));
     assert.doesNotMatch(resumed, /#EXT-X-DISCONTINUITY\n/);
+});
+
+test('a recent advancing backup keeps playback moving while primary refresh is pending', { timeout: 5000 }, async t => {
+    const feeds = { main: media(100, 102), embed: media(101, 105, { signed: 'warm' }), popout: AD, site: AD };
+    const { load } = await relay(t, feeds);
+    const before = await load();
+    assert.match(before, /live\/102\.ts/);
+    assert.doesNotMatch(before, /live\/105\.ts/);
+
+    const mainRefresh = Promise.withResolvers();
+    const warmRefresh = Promise.withResolvers();
+    feeds.main = mainRefresh.promise;
+    feeds.embed = warmRefresh.promise;
+    t.after(() => { mainRefresh.resolve(AD); warmRefresh.resolve(AD); });
+    await delay(1300);
+    const handoff = await Promise.race([load(), delay(1200, null, { ref: false })]);
+    assert.ok(handoff, 'the relay served media before either outstanding refresh finished');
+    assert.match(handoff, /#EXT-X-MEDIA-SEQUENCE:100\n/);
+    assert.match(handoff, /live\/105\.ts\?session=warm/);
+    assert.doesNotMatch(handoff, /#EXT-X-DISCONTINUITY\n|adsquared/);
 });
 
 test('selects the freshest clean backup at the same quality and keeps a real boundary', async t => {
@@ -199,6 +222,61 @@ test('rejects unexpected upstreams and local routes', async t => {
     assert.equal((await fetch(url, { method: 'POST' })).status, 404);
 });
 
+test('the native player notice credits only the CleanFeed resolver and restores host copy on unload', async () => {
+    const player = { closest: selector => selector === '.video-player-container' ? player : null };
+    function notice(detail) {
+        const paragraph = data => {
+            const element = { tagName: 'P', closest: player.closest };
+            const text = { data, nodeType: 3, isConnected: true, parentElement: element };
+            element.firstChild = element.lastChild = text;
+            return element;
+        };
+        const heading = paragraph('Ad-free via plugin');
+        const description = paragraph(detail);
+        heading.nextElementSibling = description;
+        return { heading, description, copy: () => [heading.firstChild.data, description.firstChild.data] };
+    }
+    const generic = 'An installed plugin resolved this stream.';
+    const cleanFeed = 'An installed plugin resolved this stream through CleanFeed.';
+    const prior = notice(generic);
+    const own = notice(cleanFeed);
+    let onMutation, disconnected = false;
+    const document = {
+        documentElement: {},
+        querySelectorAll: selector => {
+            assert.equal(selector, '.video-player-container p');
+            return [prior.heading, prior.description, own.heading, own.description];
+        },
+    };
+    const api = { libs: { react: {} }, components: {}, events: { listen: async () => {} },
+        ui: { registerOverlay() {} }, settings: { registerPanel() {} } };
+    const window = { addEventListener() {}, removeEventListener() {}, clearTimeout };
+    const source = await readFile(new URL('../src/ui.mjs', import.meta.url), 'utf8');
+    const dispose = runInNewContext(source.replace('export function activate', 'function activate') + '\nactivate(api);', {
+        document, api, window, localStorage: { getItem: () => 'false' },
+        MutationObserver: class {
+            constructor(callback) { onMutation = callback; }
+            observe() {}
+            disconnect() { disconnected = true; }
+        },
+    });
+    assert.deepEqual(prior.copy(), ['Ad-free via plugin', generic]);
+    assert.deepEqual(own.copy(), ['Ad-free via CleanFeed', 'CleanFeed resolved this stream']);
+
+    // React can keep the heading node when the next stream is resolved by a different plugin.
+    const detail = own.description.firstChild;
+    detail.data = generic;
+    onMutation([{ target: detail, addedNodes: [] }]);
+    assert.deepEqual(own.copy(), ['Ad-free via plugin', generic]);
+    detail.data = cleanFeed;
+    onMutation([{ target: detail, addedNodes: [] }]);
+    assert.deepEqual(own.copy(), ['Ad-free via CleanFeed', 'CleanFeed resolved this stream']);
+
+    dispose();
+    assert.equal(disconnected, true);
+    assert.deepEqual(own.copy(), ['Ad-free via plugin', cleanFeed]);
+});
+
 test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 5000 }, async () => {
     const root = fileURLToPath(new URL('../', import.meta.url));
     const runtime = fileURLToPath(new URL('../runtime/node.exe', import.meta.url));
@@ -217,5 +295,5 @@ test('the bundled Windows entry speaks protocol v1 without PATH', { timeout: 500
         message('shutdown', 3), message('exit')]));
     assert.deepEqual(await exited, [0, null]);
     const responses = Buffer.concat(out).toString().split(/Content-Length: \d+\r\n\r\n/).slice(1).map(JSON.parse);
-    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.12', hooks: [] }, {}, null]);
+    assert.deepEqual(responses.map(response => response.result), [{ plugin_version: '1.2.13', hooks: [] }, {}, null]);
 });
