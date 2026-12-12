@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { MediaLane, PlaybackSession } from './core.mjs';
-import { publicMaster, twitchText } from './twitch-web.mjs';
+import { loadPublicMaster } from './twitch-master.mjs';
+import { createPlaylistTransport } from './twitch-web.mjs';
 
 const MAX_SESSIONS = 48;
 
@@ -35,11 +36,9 @@ function withAbort(promise, signal) {
     });
 }
 
-function createMobileResolver({ loadMaster, readText = twitchText } = {}) {
+function createMobileResolver({ loadMaster, readText }) {
     return function register(api) {
         if (!api.playback) return;
-        const fetchMaster = loadMaster ?? ((channel, context, signal) =>
-            publicMaster(channel, context, signal, api.playback.fetchTwitchMaster));
         const sessions = new Set();
         api.playback.registerResolver(request => {
             const channel = typeof request?.channel === 'string' ? request.channel.toLowerCase() : '';
@@ -49,7 +48,7 @@ function createMobileResolver({ loadMaster, readText = twitchText } = {}) {
                 oldest.close();
             }
             const controller = new AbortController();
-            const lookup = context => fetchMaster(channel, context, controller.signal);
+            const lookup = context => loadMaster(channel, context, controller.signal);
             let initialized;
             const initialize = async () => {
                 const { master, context } = await Promise.any(['site', 'embed'].map(async context => {
@@ -87,6 +86,13 @@ function createMobileResolver({ loadMaster, readText = twitchText } = {}) {
     };
 }
 
-function activate(api) { return createMobileResolver()(api); }
+function activate(api) {
+    if (typeof api.playback?.fetchTwitchPlaylist !== 'function') return;
+    const readText = createPlaylistTransport(api.playback.fetchTwitchPlaylist);
+    return createMobileResolver({
+        loadMaster: (channel, context, signal) => loadPublicMaster(channel, context, signal, readText),
+        readText,
+    })(api);
+}
 
 export { activate, createMobileResolver, selectQuality };

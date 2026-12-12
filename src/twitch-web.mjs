@@ -43,15 +43,16 @@ async function twitchText(input, signal, options = {}) {
     return { text: await readBounded(response), url: finalUrl };
 }
 
-function publicMaster(channel, context, signal, fetchTwitchMaster) {
-    return loadPublicMaster(channel, context, signal, async (url, signal, options) => {
-        if (options?.method === 'POST') return twitchText(url, signal, options);
-        // Usher's response lacks CORS headers for the app's WebView origin.
+function createPlaylistTransport(fetchTwitchPlaylist) {
+    return async (input, signal, options) => {
+        if (options?.method === 'POST') return twitchText(input, signal, options);
+        const url = resolve(USHER, input);
         signal.throwIfAborted();
-        const text = await fetchTwitchMaster(url);
+        const { status, text } = await fetchTwitchPlaylist(url);
         signal.throwIfAborted();
+        if (status < 200 || status >= 300) throw Object.assign(new Error('Twitch playlist request failed'), { status });
         return { text, url };
-    });
+    };
 }
 
-export { publicMaster, twitchText };
+export { createPlaylistTransport, twitchText };
