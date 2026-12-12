@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { randomInt } from 'node:crypto';
-import { attributes, parse, resolve } from './hls.mjs';
-
-const USHER = 'https://usher.ttvnw.net/';
-const MAX_PLAYLIST_BYTES = 512 * 1024;
-const WEB_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
-const TOKEN_QUERY = 'query StreamAccessTokenQuery($channelName: String!, $params: PlaybackAccessTokenParams!) {' +
-    ' streamPlaybackAccessToken(channelName: $channelName, params: $params) { value signature } }';
+import { resolve } from './hls.mjs';
+import { USHER, MAX_PLAYLIST_BYTES, loadPublicMaster, readMaster } from './twitch-master.mjs';
 
 async function twitchText(input, signal, options = {}) {
     let url = resolve(USHER, input);
@@ -35,47 +29,6 @@ async function twitchText(input, signal, options = {}) {
     throw new Error('Too many Twitch redirects');
 }
 
-function readMaster(text, base = USHER) {
-    if (typeof text !== 'string' || text.length > MAX_PLAYLIST_BYTES) return null;
-    const playlist = parse(text, base);
-    if (!playlist.supported || playlist.ads || !playlist.variants.length || playlist.segments.length) return null;
-    // Keep the quality labels and in-band groups the native StreamNook resolver reads.
-    const groups = [];
-    for (const raw of text.split('\n')) {
-        const line = raw.trim();
-        if (!line.startsWith('#EXT-X-MEDIA:')) continue;
-        let group;
-        try { group = attributes(line.slice('#EXT-X-MEDIA:'.length)); }
-        catch { return null; }
-        if (group.URI) return null;
-        groups.push(line);
-    }
-    return { groups, variants: playlist.variants };
-}
-
-async function publicMaster(channel, context, signal) {
-    const { text: json } = await twitchText('https://gql.twitch.tv/gql', signal, {
-        method: 'POST',
-        headers: { 'Client-ID': WEB_CLIENT_ID, 'Content-Type': 'text/plain;charset=UTF-8' },
-        body: JSON.stringify({
-            operationName: 'StreamAccessTokenQuery',
-            variables: { channelName: channel, params: { platform: 'web', playerType: context, playerBackend: 'mediaplayer' } },
-            query: TOKEN_QUERY,
-        }),
-    });
-    const token = JSON.parse(json)?.data?.streamPlaybackAccessToken;
-    if (typeof token?.signature !== 'string' || typeof token?.value !== 'string') return null;
-    const url = new URL('api/v2/channel/hls/' + channel + '.m3u8', USHER);
-    url.search = new URLSearchParams({
-        sig: token.signature,
-        token: token.value,
-        player_type: context,
-        allow_source: 'true',
-        allow_audio_only: 'true',
-        p: String(randomInt(1000000)),
-    });
-    const playback = await twitchText(url.href, signal);
-    return readMaster(playback.text, playback.url);
-}
+const publicMaster = (channel, context, signal) => loadPublicMaster(channel, context, signal, twitchText);
 
 export { publicMaster, readMaster, twitchText };

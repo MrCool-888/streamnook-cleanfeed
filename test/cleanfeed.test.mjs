@@ -8,6 +8,8 @@ import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import { startPlaybackServer } from '../src/playback.mjs';
 import { readMaster } from '../src/twitch.mjs';
+import { createMobileResolver, selectQuality } from '../src/mobile.mjs';
+import { twitchText as browserTwitchText } from '../src/twitch-web.mjs';
 
 const CDN = 'https://example.ttvnw.net';
 const LIVE_AT = 1760000000000;
@@ -45,6 +47,63 @@ async function relay(t, feeds, onAdStatus) {
     return { ...(await resolve()), resolve };
 }
 
+test('browser Twitch fetch omits credentials and follows opaque cross-origin redirects', async () => {
+    const originalFetch = globalThis.fetch;
+    let options;
+    globalThis.fetch = async (_url, requestOptions) => {
+        options = requestOptions;
+        return { ok: true, url: 'https://video-edge.example.ttvnw.net/live.m3u8',
+            headers: new Headers(), body: null, text: async () => '#EXTM3U\n' };
+    };
+    try {
+        const result = await browserTwitchText('https://usher.ttvnw.net/live.m3u8', new AbortController().signal);
+        assert.equal(options.credentials, 'omit');
+        assert.equal(options.redirect, 'follow');
+        assert.equal(result.url, 'https://video-edge.example.ttvnw.net/live.m3u8');
+    } finally { globalThis.fetch = originalFetch; }
+});
+test('mobile resolver returns synchronously and preserves a clean forward playlist across a simulated handoff', async () => {
+    assert.equal(selectQuality(readMaster(master('main')), '1080p60').height, 1080);
+    assert.equal(selectQuality(readMaster(master('main')), 'nonsense').height, 1080, 'unsupported qualities fall back to best');
+    let resolveHook;
+    const dispose = createMobileResolver({
+        loadMaster: async (_channel, context) => readMaster(master(context)),
+        readText: async url => ({ url, text: feeds[new URL(url).pathname.slice(1, -5)] }),
+    })({ playback: { registerResolver: callback => { resolveHook = callback; return () => {}; } } });
+    const feeds = { site: media(100, 102), embed: media(100, 102), popout: AD };
+    const handle = resolveHook({ channel: 'example', quality: '1080p60' });
+    assert.ok(handle, 'valid channel resolver is synchronous');
+    assert.equal(resolveHook({ channel: 'invalid channel', quality: 'best' }), null);
+    const before = await handle.playlist(new AbortController().signal);
+    assert.match(before, /live\/102\.ts/);
+    feeds.site = AD;
+    feeds.embed = media(101, 105, { signed: 'mobile-backup' });
+    await delay(240);
+    const after = await handle.playlist(new AbortController().signal);
+    assert.match(after, /#EXT-X-MEDIA-SEQUENCE:100\n/);
+    assert.match(after, /live\/105\.ts\?session=mobile-backup/);
+    assert.doesNotMatch(after, /adsquared|Amazon|stitched-ad/);
+    handle.close();
+    dispose();
+});
+test('mobile resolver retries a failed initial master and keeps worst on a video rendition', async () => {
+    const audio = '#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"\n' + CDN + '/audio.m3u8';
+    const withAudio = readMaster(master('main') + '\n' + audio);
+    assert.equal(selectQuality(withAudio, 'worst').height, 1080);
+    assert.equal(selectQuality(withAudio, 'audio_only').height, 0);
+    let resolveHook;
+    let online = false;
+    const dispose = createMobileResolver({
+        loadMaster: async () => online ? withAudio : null,
+        readText: async url => ({ url, text: media(100, 102) }),
+    })({ playback: { registerResolver: callback => { resolveHook = callback; } } });
+    const handle = resolveHook({ channel: 'example', quality: 'worst' });
+    try {
+        assert.equal(await handle.playlist(new AbortController().signal), null);
+        online = true;
+        assert.match(await handle.playlist(new AbortController().signal), /live\/102\.ts/);
+    } finally { dispose(); }
+});
 test('the Source playlist advances through an ad and back on one URL with the same clock', async t => {
     const feeds = { main: media(100, 102), embed: media(100, 102), popout: AD, site: AD };
     const { result, load } = await relay(t, feeds);
