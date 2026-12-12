@@ -36,6 +36,10 @@ Open the gear on **Settings → Plugins → Installed → Twitch CleanFeed** and
 
 For broadcasts with multiple resolutions, choose **Source** for the broadcaster's original quality. During an ad break, CleanFeed prefers matching resolution and frame rate when that feed is close to the live edge. It can use a compatible lower rendition. If all available feeds carry ads, playback may buffer until clean segments return. Twitch Turbo and channel subscriptions that already provide ad-free playback use StreamNook's normal path.
 
+## Ad-block notices on Android
+
+**Ads blocked by CleanFeed** appears in the player's top-left corner for four seconds when CleanFeed detects an ad break and delivers fresh clean video. The notice is on by default. To change it, open **You → Plugins → Installed**, tap the gear for **Twitch CleanFeed**, and switch **Show ad-block notices** on or off. CleanFeed remembers your choice.
+
 ## How it works
 
 On Windows, the process plugin uses StreamNook's `playback.resolve` hook. It retains the quality ladder received from the host and gives each rendition a loopback media URL. Behind that URL, CleanFeed keeps a forward-only playlist and switches between compatible feeds. A verified recent backup can keep the player moving while the primary playlist refresh is pending. It warms the public embed feed and refreshes the active backup once a handoff occurs. It uses no account credential grants or third-party playback service. [StreamNook playback hooks](https://docs.streamnook.app/api-hooks)

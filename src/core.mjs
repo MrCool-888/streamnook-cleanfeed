@@ -46,6 +46,10 @@ class MediaLane {
         this.lastAdvanceAt = -Infinity;
     }
 
+    hasRecentAds(now = performance.now()) {
+        return [...this.feeds.values()].some(feed => now - feed.adSeenAt < AD_EVIDENCE_MAX_AGE);
+    }
+
     refresh(feed, interval = 200) {
         if (feed.pending) return feed.pending;
         if (performance.now() - feed.attemptAt < interval) return Promise.resolve(feed.sample);
@@ -69,7 +73,7 @@ class MediaLane {
             if ((main || context === 'site') && (playlist.ads || (playlist.supported && playlist.segments.length))) {
                 const now = performance.now();
                 feed.adSeenAt = playlist.ads ? now : -Infinity;
-                this.reportAds([...this.feeds.values()].some(other => now - other.adSeenAt < AD_EVIDENCE_MAX_AGE));
+                this.reportAds?.(this.hasRecentAds(now));
             }
             if (playlist.ads) this.window.forgetHints(feed.context);
             if (!playlist.supported || playlist.ads || (!main && playlist.ended) ||

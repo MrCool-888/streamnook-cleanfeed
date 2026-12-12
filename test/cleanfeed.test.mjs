@@ -62,29 +62,58 @@ test('browser Twitch fetch omits credentials and follows opaque cross-origin red
         assert.equal(result.url, 'https://video-edge.example.ttvnw.net/live.m3u8');
     } finally { globalThis.fetch = originalFetch; }
 });
-test('mobile resolver returns synchronously and preserves a clean forward playlist across a simulated handoff', async () => {
+test('mobile resolver announces each ad break only after the clean playlist advances', async t => {
     assert.equal(selectQuality(readMaster(master('main')), '1080p60').height, 1080);
     assert.equal(selectQuality(readMaster(master('main')), 'nonsense').height, 1080, 'unsupported qualities fall back to best');
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const shown = [], hidden = [];
     let resolveHook;
     const dispose = createMobileResolver({
         loadMaster: async (_channel, context) => readMaster(master(context)),
         readText: async url => ({ url, text: feeds[new URL(url).pathname.slice(1, -5)] }),
+        notice: { show: owner => shown.push(owner), hide: owner => hidden.push(owner) },
     })({ playback: { registerResolver: callback => { resolveHook = callback; return () => {}; } } });
+    t.after(dispose);
     const feeds = { site: media(100, 102), embed: media(100, 102), popout: AD };
     const handle = resolveHook({ channel: 'example', quality: '1080p60' });
     assert.ok(handle, 'valid channel resolver is synchronous');
     assert.equal(resolveHook({ channel: 'invalid channel', quality: 'best' }), null);
     const before = await handle.playlist(new AbortController().signal);
     assert.match(before, /live\/102\.ts/);
+    assert.deepEqual(shown, []);
+
     feeds.site = AD;
+    feeds.embed = AD;
+    now += 2000;
+    assert.match(await handle.playlist(), /live\/102\.ts/);
+    assert.deepEqual(shown, [], 'held clean segments are insufficient');
+
     feeds.embed = media(101, 105, { signed: 'mobile-backup' });
-    await delay(240);
+    now += 2000;
     const after = await handle.playlist(new AbortController().signal);
     assert.match(after, /#EXT-X-MEDIA-SEQUENCE:100\n/);
     assert.match(after, /live\/105\.ts\?session=mobile-backup/);
     assert.doesNotMatch(after, /adsquared|Amazon|stitched-ad/);
+    assert.deepEqual(shown, [handle]);
+
+    feeds.embed = media(103, 107);
+    now += 2000;
+    assert.match(await handle.playlist(), /live\/107\.ts/);
+    assert.deepEqual(shown, [handle], 'a single ad break does not repeat the notice');
+
+    feeds.site = media(104, 108);
+    now += 2000;
+    assert.match(await handle.playlist(), /live\/108\.ts/);
+    feeds.site = AD;
+    feeds.embed = media(106, 110);
+    now += 2000;
+    assert.match(await handle.playlist(), /live\/110\.ts/);
+    assert.deepEqual(shown, [handle, handle]);
+
     handle.close();
-    dispose();
+    assert.deepEqual(hidden, [handle]);
+    assert.equal(await handle.playlist(), null);
 });
 test('mobile resolver retries a failed initial master and keeps worst on a video rendition', async () => {
     const audio = '#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"\n' + CDN + '/audio.m3u8';

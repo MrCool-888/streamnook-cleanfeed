@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { MediaLane, PlaybackSession } from './core.mjs';
+import { createMobileNotice } from './mobile-notice.mjs';
 import { loadPublicMaster } from './twitch-master.mjs';
 import { createPlaylistTransport } from './twitch-web.mjs';
 
@@ -36,10 +37,11 @@ function withAbort(promise, signal) {
     });
 }
 
-function createMobileResolver({ loadMaster, readText }) {
+function createMobileResolver({ loadMaster, readText, notice }) {
     return function register(api) {
         if (!api.playback) return;
         const sessions = new Set();
+        let active;
         api.playback.registerResolver(request => {
             const channel = typeof request?.channel === 'string' ? request.channel.toLowerCase() : '';
             if (!/^[a-z0-9_]{1,25}$/.test(channel)) return null;
@@ -50,6 +52,7 @@ function createMobileResolver({ loadMaster, readText }) {
             const controller = new AbortController();
             const lookup = context => loadMaster(channel, context, controller.signal);
             let initialized;
+            let announced = false;
             const initialize = async () => {
                 const { master, context } = await Promise.any(['site', 'embed'].map(async context => {
                     const master = await lookup(context);
@@ -60,12 +63,14 @@ function createMobileResolver({ loadMaster, readText }) {
                 const target = selectQuality(master, request.quality);
                 if (!target) return null;
                 const session = new PlaybackSession(master, context, lookup, controller);
-                return new MediaLane(session, target, readText, () => {});
+                return new MediaLane(session, target, readText);
             };
             const state = {
                 close() {
                     controller.abort();
                     sessions.delete(state);
+                    if (active === state) active = undefined;
+                    notice?.hide(state);
                 },
                 playlist(signal) {
                     if (controller.signal.aborted || signal?.aborted) return Promise.resolve(null);
@@ -73,10 +78,25 @@ function createMobileResolver({ loadMaster, readText }) {
                         if (!lane) initialized = undefined;
                         return lane;
                     });
-                    const result = initialized.then(lane => controller.signal.aborted ? null : lane?.playlist(true) ?? null);
+                    const result = initialized.then(async lane => {
+                        if (!lane || controller.signal.aborted || signal?.aborted) return null;
+                        const previousEdge = lane.window.lastLive;
+                        const playlist = await lane.playlist(true);
+                        if (active !== state || signal?.aborted) return playlist;
+                        if (!lane.hasRecentAds()) {
+                            announced = false;
+                        } else if (!announced && playlist && lane.window.lastLive !== previousEdge) {
+                            // A held playlist can return old clean segments while every feed has ads.
+                            announced = true;
+                            notice?.show(state);
+                        }
+                        return playlist;
+                    });
                     return withAbort(result, signal);
                 },
             };
+            if (active) notice?.hide(active);
+            active = state;
             sessions.add(state);
             return state;
         });
@@ -89,10 +109,16 @@ function createMobileResolver({ loadMaster, readText }) {
 function activate(api) {
     if (typeof api.playback?.fetchTwitchPlaylist !== 'function') return;
     const readText = createPlaylistTransport(api.playback.fetchTwitchPlaylist);
-    return createMobileResolver({
+    const notice = createMobileNotice(api);
+    const closePlayback = createMobileResolver({
         loadMaster: (channel, context, signal) => loadPublicMaster(channel, context, signal, readText),
         readText,
+        notice,
     })(api);
+    return () => {
+        closePlayback();
+        notice.dispose();
+    };
 }
 
 export { activate, createMobileResolver, selectQuality };
